@@ -23,6 +23,7 @@ from scale.agent.status import parse_agent_status
 from scale.worker.colima import ColimaWorker
 from scale.worker.review import ReviewWorker
 from scale.worker.ssh import SSHWorker
+from scale.worker.tmux import TmuxWorker
 from scale.workspace.manager import WorkspaceManager
 from scale.planner.runner import PlannerRunner
 from scale.triage.runner import TriageRunner
@@ -68,9 +69,11 @@ class Orchestrator:
                     return False
         return True
 
-    def _make_worker(self) -> LocalWorker | SSHWorker | ColimaWorker:
+    def _make_worker(self) -> LocalWorker | SSHWorker | ColimaWorker | TmuxWorker:
         if self._config.worker.sandbox is not None:
             return ColimaWorker(self._workspace, self._config)
+        if self._config.worker.tmux is not None:
+            return TmuxWorker(self._workspace, self._config)
         hosts = self._config.worker.ssh_hosts
         if hosts:
             host = hosts[self._ssh_index % len(hosts)]

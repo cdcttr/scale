@@ -35,6 +35,10 @@ scale/
   triage/agent.py        — TriageAgent: issue readiness assessment via ClaudeRunner
   triage/runner.py       — TriageRunner
   worker/local.py        — LocalWorker: multi-turn claude loop
+  worker/tmux.py         — TmuxWorker: interactive claude in a host tmux session
+  worker/colima.py       — ColimaWorker: interactive claude in tmux inside a sandbox container
+  worker/interactive.py  — shared tmux turn driver (trust dialog, paste prompt, wait for Stop hook)
+  worker/receipts_hook.py — stdlib Claude Code hook writing events to the receipts folder
   workspace/manager.py   — per-issue workspace setup and hook execution
   prompt/renderer.py     — Liquid template renderer (strict undefined)
   main.py                — CLI entry point
