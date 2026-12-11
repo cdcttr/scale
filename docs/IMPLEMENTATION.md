@@ -169,6 +169,10 @@ The section is named `codex` for spec compatibility; it controls the `claude` CL
 |---|---|---|---|
 | `ssh_hosts` | `list[str]` | `[]` | Remote hosts in `[user@]host` format for SSH worker |
 | `max_concurrent_agents_per_host` | `int` | `3` | Slot cap per SSH host |
+| `sandbox` | `SandboxConfig \| None` | `None` | Run each agent interactively in tmux inside a disposable Colima container (`scale/worker/colima.py`). Requires `agent.publish: orchestrator` |
+| `tmux` | `TmuxConfig \| None` | `None` | Run each agent interactively in tmux session `scale-<issue>` on this machine (`scale/worker/tmux.py`); no sandbox. Fields: `agent_command` (default `claude --dangerously-skip-permissions`), `start_timeout_s` (`60`), `keep_session` (`false`). Cannot be combined with `sandbox` or `ssh_hosts` |
+
+Interactive workers (`sandbox`, `tmux`) share `scale/worker/interactive.py`: Claude Code hooks write events to a per-attempt receipts folder (`<workspace.root>/_receipts/<issue>/<stamp>-a<attempt>/`), the prompt is pasted into the session, and the turn ends at the `Stop` hook. Watch a tmux agent with `tmux attach -r -t scale-<issue>`; drop `-r` to type into it. Prompts a human types are not listed in the receipts' `sent.jsonl`.
 
 ### 3.3 Environment Variable Substitution
 

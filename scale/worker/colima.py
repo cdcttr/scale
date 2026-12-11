@@ -10,19 +10,16 @@ Each run gets a disposable container in the Colima VM:
 
 The agent runs in tmux session "main", so an operator can watch
 (`docker exec -it <box> tmux attach -r -t main`) or steer (drop -r).
-In-box Claude Code hooks append events to /receipts/events.jsonl; the worker
-pastes the prompt (bracketed paste, so newlines don't submit early), records it
-in /receipts/sent.jsonl (prompts not listed there were typed by a human), and
-waits for the Stop hook.
+In-box Claude Code hooks (from the agent-box image) append events to
+/receipts/events.jsonl; the turn itself is driven by scale/worker/interactive.py,
+the same code TmuxWorker uses on the host.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
@@ -32,12 +29,12 @@ from scale.prompt.renderer import render_prompt
 from scale.publish import apply_publish_mode
 from scale.tracker.models import Issue
 from scale.worker.base import Worker
+from scale.worker.interactive import run_interactive_turn
 from scale.workspace.manager import WorkspaceManager, sanitize_identifier
 
 logger = logging.getLogger(__name__)
 
 DockerFn = Callable[..., Awaitable[tuple[int, str, str]]]
-_POLL_S = 0.5
 
 
 def _box_name(identifier: str) -> str:
@@ -85,22 +82,6 @@ class ColimaWorker(Worker):
         rc, out, _ = await self._docker("inspect", "-f", "{{.State.Running}}", box)
         return rc == 0 and out.strip() == "true"
 
-    @staticmethod
-    def _read_events(path: Path, offset: int) -> tuple[list[dict], int]:
-        if not path.exists():
-            return [], offset
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
-        complete = data[: data.rfind(b"\n") + 1] if b"\n" in data else b""
-        events = []
-        for line in complete.splitlines():
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-        return events, offset + len(complete)
-
     async def run(
         self,
         issue: Issue,
@@ -116,7 +97,6 @@ class ColimaWorker(Worker):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         receipts = self._root / "_receipts" / sanitize_identifier(issue.identifier) / f"{stamp}-a{attempt or 1}"
         receipts.mkdir(parents=True, exist_ok=True)
-        events_path = receipts / "events.jsonl"
         box = _box_name(issue.identifier)
         sb = self._sb
 
@@ -134,63 +114,19 @@ class ColimaWorker(Worker):
                 "-v", f"{receipts}:/receipts",
                 sb.image,
             )
-            await self._d("exec", box, "tmux", "new-session", "-d", "-s", "main",
-                          "-x", "220", "-y", "50", sb.agent_command)
-
-            offset = 0
-            deadline = time.monotonic() + sb.start_timeout_s
-            started = False
-            while not started:
-                evs, offset = self._read_events(events_path, offset)
-                for ev in evs:
-                    emit({"type": "scale:hook", "event": ev.get("hook_event_name"), "data": ev})
-                    started = started or ev.get("hook_event_name") == "SessionStart"
-                if started:
-                    break
-                if time.monotonic() > deadline or not await self._alive(box):
-                    raise RuntimeError(f"agent session in {box} did not start within {sb.start_timeout_s:.0f}s")
-                await asyncio.sleep(_POLL_S)
-
             prompt = apply_publish_mode(
                 render_prompt(config.prompt_template, issue, attempt, previous_attempt_summary), config
             )
-            with open(receipts / "sent.jsonl", "a") as f:
-                f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(),
-                                    "sender": "orchestrator", "prompt": prompt}) + "\n")
-            await self._d("exec", "-i", box, "tmux", "load-buffer", "-b", "scale", "-", input=prompt)
-            await self._d("exec", box, "tmux", "paste-buffer", "-p", "-d", "-b", "scale", "-t", "main")
-            await asyncio.sleep(0.5)
-            await self._d("exec", box, "tmux", "send-keys", "-t", "main", "Enter")
-            logger.info("issue_identifier=%s prompt sent to %s (receipts %s)", issue.identifier, box, receipts)
 
-            deadline = time.monotonic() + config.codex.turn_timeout_ms / 1000
-            stop: Optional[dict] = None
-            while stop is None:
-                evs, offset = self._read_events(events_path, offset)
-                for ev in evs:
-                    emit({"type": "scale:hook", "event": ev.get("hook_event_name"), "data": ev})
-                    if ev.get("hook_event_name") == "Stop":
-                        stop = ev
-                if stop is not None:
-                    break
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"agent turn in {box} timed out after {config.codex.turn_timeout_ms / 1000:.0f}s")
-                if not await self._alive(box):
-                    raise RuntimeError(f"agent box {box} exited before the turn finished")
-                await asyncio.sleep(_POLL_S)
+            async def tmux(*args: str, input: Optional[str] = None) -> str:
+                return await self._d("exec", *(["-i"] if input is not None else []), box, "tmux", *args, input=input)
 
-            emit({"type": "scale:final", "message": stop.get("last_assistant_message") or ""})
-            for t in receipts.glob("transcript-*.jsonl"):
-                for line in t.read_text(errors="replace").splitlines():
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    usage = (entry.get("message") or {}).get("usage") if entry.get("type") == "assistant" else None
-                    if usage:
-                        emit({"type": "assistant", "message": {"usage": usage}})
-            logger.info("issue_identifier=%s turn finished: %s", issue.identifier,
-                        (stop.get("last_assistant_message") or "")[:200])
+            await run_interactive_turn(
+                tmux=tmux, alive=lambda: self._alive(box), target="main",
+                new_session_args=[sb.agent_command], receipts=receipts, prompt=prompt,
+                start_timeout_s=sb.start_timeout_s, turn_timeout_s=config.codex.turn_timeout_ms / 1000,
+                label=f"in {box} ({issue.identifier})", emit=emit,
+            )
         finally:
             if not sb.keep_box:
                 await self._d("rm", "-f", box, check=False)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TrackerConfig(BaseModel):
@@ -80,10 +80,28 @@ class SandboxConfig(BaseModel):
     keep_box: bool = False                    # leave the box running after the turn (for inspection)
 
 
+class TmuxConfig(BaseModel):
+    """Run each agent interactively in a tmux session on this machine (scale/worker/tmux.py).
+
+    No sandbox: the agent runs as the operator, with the operator's credentials, like
+    LocalWorker. Watch with `tmux attach -r -t scale-<issue>`, or steer (drop -r).
+    """
+    agent_command: str = "claude --dangerously-skip-permissions"
+    start_timeout_s: float = 60.0
+    keep_session: bool = False                # leave the session running after the turn
+
+
 class WorkerConfig(BaseModel):
     ssh_hosts: list[str] = []
     max_concurrent_agents_per_host: int = 3
     sandbox: Optional[SandboxConfig] = None
+    tmux: Optional[TmuxConfig] = None
+
+    @model_validator(mode="after")
+    def _one_worker_kind(self) -> "WorkerConfig":
+        if self.tmux is not None and (self.sandbox is not None or self.ssh_hosts):
+            raise ValueError("worker.tmux cannot be combined with worker.sandbox or worker.ssh_hosts")
+        return self
 
 
 class TriageConfig(BaseModel):
